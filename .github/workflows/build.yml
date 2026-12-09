@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed git github-cli rust libinput fprintd iproute2 iputils
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # makepkg refuses to run as root.
+      - name: Build and test
+        run: |
+          useradd --create-home builder
+          chown -R builder: .
+          runuser -u builder -- makepkg --noconfirm
+
+      # The tag must name the version that was built: v<pkgver>-<pkgrel>.
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          package="t2-touchid-${GITHUB_REF_NAME#v}-x86_64.pkg.tar.zst"
+          test -f "$package"
+          sha256sum "$package" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$package" SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes

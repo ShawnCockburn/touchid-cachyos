@@ -1,0 +1,121 @@
+#!/bin/bash
+# SPDX-License-Identifier: 0BSD
+# Adds or removes the pam_fprintd line for sudo and polkit. Run by hand: no
+# package hook calls this.
+set -euo pipefail
+
+etc=${T2_TOUCHID_PAM_ETC:-/etc/pam.d}
+vendor=${T2_TOUCHID_PAM_VENDOR:-/usr/lib/pam.d}
+services=(sudo polkit-1)
+line=$'-auth\t\tsufficient\tpam_fprintd.so timeout=10'
+auth='^-?auth[[:space:]]'
+ours='^-?auth[[:space:]].*pam_fprintd\.so'
+
+die() {
+  printf 't2-touchid-pam: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Usage: t2-touchid-pam status
+       t2-touchid-pam enable [sudo] [polkit]
+       t2-touchid-pam disable [sudo] [polkit]
+
+enable puts one line ahead of the password in the service's PAM file:
+  $line
+disable removes it. Both are safe to repeat and default to both services.
+EOF
+}
+
+# The file PAM reads for a service: /etc wins over the vendor directory.
+active_file() {
+  if [[ -f $etc/$1 ]]; then
+    printf '%s\n' "$etc/$1"
+  elif [[ -f $vendor/$1 ]]; then
+    printf '%s\n' "$vendor/$1"
+  else
+    return 1
+  fi
+}
+
+# Prints the service's PAM file with every fingerprint line dropped and, for
+# "with", exactly one put back ahead of the first auth line.
+desired() {
+  local file l added=
+  file=$(active_file "$1")
+  while IFS= read -r l || [[ -n $l ]]; do
+    [[ $l =~ $ours ]] && continue
+    if [[ $2 == with && -z $added && $l =~ $auth ]]; then
+      printf '%s\n' "$line"
+      added=1
+    fi
+    printf '%s\n' "$l"
+  done <"$file"
+  [[ $2 == without || -n $added ]]
+}
+
+# An /etc file identical to the vendor one is only a mask, so it is removed
+# rather than written: that is how disable undoes the polkit override.
+install_content() {
+  local target=$etc/$1 tmp
+  if [[ -f $vendor/$1 && $2 == "$(<"$vendor/$1")" ]]; then
+    rm -f "$target"
+    return
+  fi
+  [[ -f $target && $2 == "$(<"$target")" ]] && return
+  tmp=$(mktemp "$target.XXXXXX")
+  if ! { printf '%s\n' "$2" >"$tmp" && chmod 644 "$tmp" && mv "$tmp" "$target"; }; then
+    rm -f "$tmp"
+    die "$1: could not write $target"
+  fi
+}
+
+state() {
+  local file l n=0
+  file=$(active_file "$1") || { echo 'not installed'; return; }
+  while IFS= read -r l || [[ -n $l ]]; do
+    [[ $l =~ $ours ]] && n=$((n + 1))
+  done <"$file"
+  case $n in
+    0) echo disabled ;;
+    1) echo enabled ;;
+    *) echo "enabled, but with $n fingerprint lines: run enable again to repair" ;;
+  esac
+}
+
+change() {
+  local want
+  active_file "$2" >/dev/null || die "$2: no PAM configuration found"
+  want=$(desired "$2" "$1") || die "$2: no auth line to put the fingerprint line ahead of"
+  install_content "$2" "$want"
+}
+
+main() {
+  local command=${1:-} mode service
+  shift || true
+  case $command in
+    status) (( $# == 0 )) || die 'status takes no arguments' ;;
+    enable) mode=with ;;
+    disable) mode=without ;;
+    -h | --help | help) usage; return ;;
+    *) usage >&2; exit 2 ;;
+  esac
+
+  (( $# )) || set -- "${services[@]}"
+  for service; do
+    [[ $service == polkit ]] && service=polkit-1
+    [[ " ${services[*]} " == *" $service "* ]] || die "unknown service $service (expected sudo or polkit)"
+    if [[ $command != status ]]; then
+      [[ -w $etc ]] || die "cannot write to $etc: run as root"
+      change "$mode" "$service"
+    fi
+    printf '%s: %s\n' "$service" "$(state "$service")"
+  done
+
+  if [[ $command == enable ]]; then
+    echo 'Test in a new terminal before closing this one: sudo -k, then sudo true.'
+  fi
+}
+
+main "$@"

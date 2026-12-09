@@ -1,0 +1,73 @@
+#!/bin/bash
+# SPDX-License-Identifier: 0BSD
+# Runs t2-touchid-pam against throwaway directories. Usage: t2-touchid-pam-test [path-to-helper]
+set -euo pipefail
+
+helper=${1:-$(dirname "$0")/t2-touchid-pam}
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+export T2_TOUCHID_PAM_ETC=$root/etc T2_TOUCHID_PAM_VENDOR=$root/vendor
+failures=0
+
+check() {
+  if "${@:2}"; then
+    printf 'ok   %s\n' "$1"
+  else
+    printf 'FAIL %s\n' "$1"
+    failures=$((failures + 1))
+  fi
+}
+
+fingerprint_lines() {
+  grep -c 'pam_fprintd\.so' "$1" || true
+}
+
+reset() {
+  rm -rf "$root/etc" "$root/vendor"
+  mkdir -p "$root/etc" "$root/vendor"
+  printf '%s\n' '#%PAM-1.0' 'auth		include		system-auth' 'account		include		system-auth' \
+    >"$root/etc/sudo"
+  printf '%s\n' '#%PAM-1.0' '' 'auth       include      system-auth' 'account    include      system-auth' \
+    >"$root/vendor/polkit-1"
+  cp "$root/etc/sudo" "$root/sudo.orig"
+}
+
+reset
+bash "$helper" enable sudo >/dev/null
+check 'enable adds one line to sudo' [ "$(fingerprint_lines "$root/etc/sudo")" = 1 ]
+check 'the line sits ahead of the first auth line' \
+  [ "$(sed -n 2p "$root/etc/sudo")" = '-auth		sufficient	pam_fprintd.so timeout=10' ]
+bash "$helper" enable sudo >/dev/null
+check 'enable twice still leaves one line' [ "$(fingerprint_lines "$root/etc/sudo")" = 1 ]
+bash "$helper" disable sudo >/dev/null
+check 'disable restores sudo exactly' cmp -s "$root/etc/sudo" "$root/sudo.orig"
+
+reset
+sed -i '1a -auth sufficient pam_fprintd.so\n-auth sufficient pam_fprintd.so' "$root/etc/sudo"
+check 'status reports a duplicate' grep -q 'with 2 fingerprint lines' <(bash "$helper" status)
+bash "$helper" enable sudo >/dev/null
+check 'enable repairs a duplicate' [ "$(fingerprint_lines "$root/etc/sudo")" = 1 ]
+
+reset
+bash "$helper" enable polkit >/dev/null
+check 'enable creates the polkit override' [ "$(fingerprint_lines "$root/etc/polkit-1")" = 1 ]
+check 'the vendor polkit file is untouched' [ "$(fingerprint_lines "$root/vendor/polkit-1")" = 0 ]
+bash "$helper" disable polkit >/dev/null
+check 'disable removes the polkit override' [ ! -e "$root/etc/polkit-1" ]
+
+reset
+printf '%s\n' '#%PAM-1.0' 'auth required pam_env.so' 'auth include system-auth' >"$root/etc/polkit-1"
+bash "$helper" enable polkit >/dev/null
+bash "$helper" disable polkit >/dev/null
+check 'disable keeps a customised polkit file' grep -q pam_env.so "$root/etc/polkit-1"
+
+reset
+bash "$helper" disable >/dev/null
+check 'disable with nothing enabled changes nothing' cmp -s "$root/etc/sudo" "$root/sudo.orig"
+check 'and creates no polkit override' [ ! -e "$root/etc/polkit-1" ]
+
+reset
+check 'an unknown service is refused' bash -c '! bash "$1" enable sshd 2>/dev/null' _ "$helper"
+check 'and nothing is created for it' [ ! -e "$root/etc/sshd" ]
+
+exit "$((failures > 0))"
